@@ -197,6 +197,19 @@ The token name is the host name shown by `list_hosts`. Give the assistant the co
 OpenCode support is the least exercised: its output parsing was checked against a real run, a complete session through
 the runner was not.
 
+## Open sessions and plan usage
+
+Set `"openSessions": "read"` or `"control"` in the runner config (default `off`) to make the Claude Code sessions you
+already have open visible: `list_sessions` lists them, `session_status` adds their last reply, and with `control`,
+`send_message` types into those running in tmux (marked `[via muse-notify]`, never while a dialog is open). The reply
+lands in the inbox. **`control` lets the holder of the control token give orders to sessions with whatever permissions
+they already have.** Codex and OpenCode offer no comparable list, so only hub-started sessions of those appear.
+
+With `"usageRemote": "/path/to/remote.json"` (the file `good-habits connect --url` writes) every message carries the
+Claude and Codex 5 h / 7 d utilisation, the quest tokens and whether extra cost is possible (`extra_cost_cents: 0` only
+when both CLIs use a subscription login, no API key is set and Claude extra usage is off). The runner removes API key
+variables from the sessions it starts.
+
 ## Security
 
 - One random 256-bit token per client, stored as SHA-256 hash, revocable with `token remove <name>`.

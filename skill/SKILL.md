@@ -28,3 +28,7 @@ Starting sessions (tools `list_hosts`, `start_session`, `session_status`, `send_
 - Write the task as a complete briefing: goal, what done looks like, what not to touch.
 - Use `mode: "remote"` when the user wants to watch or take over in the Claude app.
 - The result arrives in the inbox by itself; do not poll `session_status` in a loop.
+- `list_sessions` also shows the sessions the user has open (`open`). `session_status` gives their state and last reply;
+  `send_message` types into them, only for `writable` ones, and the reply arrives in the inbox.
+- Messages carry `usage.line` (Claude and Codex 5h/7d utilisation, quest tokens, extra cost): include it when you tell
+  the user that work finished. `usage` returns it on demand.

@@ -9,6 +9,7 @@ import { inlinePaths, parseAttachments } from '../src/attachments.js';
 import { Hub } from '../src/hub.js';
 import { createMcpServer } from '../src/mcp.js';
 import { loadConfig, Runner } from '../src/runner.js';
+import { billing, summarize } from '../src/usage.js';
 import { bind } from '../src/server.js';
 import { Store } from '../src/store.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -116,4 +117,25 @@ test('agent command lines and output parsing', () => {
 test('opencode JSON events', () => {
   const out = '{"type":"step_start","sessionID":"ses_1","part":{}}\n{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"PONG"}}\n';
   assert.deepEqual(ADAPTERS.opencode.parse(out), { result: 'PONG', nativeId: 'ses_1' });
+});
+
+test('open sessions are listed and writable only where the host allows it; usage rides along', async () => {
+  const { hub, nori } = setup();
+  const box = client('box', 'runner');
+  const usage = summarize({ subscriptions: [{ subscription: 'claude-max', available: 5, realUsage: { windows: [{ minutes: 300, usedPercent: 24 }] } }] }, { extra_cost_cents: 0 });
+  assert.equal(usage.line, 'Claude 5h 24% 7d ?%, quest 5 | extra cost 0 ct');
+  const open = [{ id: 'aaa', name: 'work', status: 'idle', pane: '%1', last_reply: 'hello' }, { id: 'bbb', name: 'plain', status: 'idle' }];
+  await hub.call(box, 'runner_poll', { capabilities: { open_sessions: 'control', open, usage } });
+  const list = await nori('list_sessions');
+  assert.deepEqual(list.open.map((s) => [s.id, s.writable, s.pane]), [['aaa', true, undefined], ['bbb', false, undefined]]);
+  assert.equal((await nori('session_status', { id: 'aaa' })).last_reply, 'hello');
+  await assert.rejects(nori('send_message', { id: 'bbb', text: 'x' }), /read only/);
+  await nori('send_message', { id: 'aaa', text: 'status?' });
+  const [command] = await hub.call(box, 'runner_poll', { capabilities: { open_sessions: 'control', open, usage } });
+  assert.equal(command.type, 'send_open');
+  await hub.call(box, 'runner_report', { open_id: 'aaa', status: 'idle', result: 'all good' });
+  const [message] = await nori('next', {});
+  assert.equal(message.title, 'work: reply');
+  assert.equal(message.usage.claude['5h'], 24);
+  assert.equal(billing({ env: { ANTHROPIC_API_KEY: 'x' }, home: dir }).extra_cost_cents, null);
 });

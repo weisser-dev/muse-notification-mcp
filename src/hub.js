@@ -6,7 +6,7 @@ export const MAX_WAIT_SECONDS = 600;
 export const OPERATIONS = {
   send: ['send', 'status'],
   receive: ['next', 'ack', 'answer', 'get_attachment'],
-  control: ['list_hosts', 'start_session', 'list_sessions', 'session_status', 'send_message', 'stop_session'],
+  control: ['usage', 'list_hosts', 'start_session', 'list_sessions', 'session_status', 'send_message', 'stop_session'],
   runner: ['runner_poll', 'runner_report'],
 };
 const roleOf = Object.fromEntries(Object.entries(OPERATIONS).flatMap(([role, ops]) => ops.map((op) => [op, role])));
@@ -20,7 +20,8 @@ export class Hub {
     this.recent = new Map();
     const add = store.add.bind(store);
     store.add = (message) => {
-      const stored = add(message);
+      const usage = this.sessions?.usage();
+      const stored = add(usage ? { ...message, meta: { ...message.meta, usage } } : message);
       onMessage(stored);
       return stored;
     };
@@ -64,8 +65,11 @@ export class Hub {
       case 'start_session':
         this.limit(client);
         return sessions.start(args, client.name);
-      case 'list_sessions': return sessions.list();
+      case 'list_sessions': return { started: sessions.list(), open: sessions.openSessions().map(({ last_reply, ...s }) => s) };
+      case 'usage': return sessions.usage() ?? { line: 'no usage reported' };
       case 'session_status': {
+        const open = sessions.findOpen(String(args.id));
+        if (open) return { ...open, usage: sessions.usage() };
         // Waits while a turn is queued or running.
         return store.waitFor(`session:${args.id}`, () => {
           const session = sessions.get(args.id);

@@ -59,7 +59,7 @@ const as = (name) => ({ authorization: `Bearer ${token(name)}` });
 test('tools follow the role of the token', async () => {
   const names = async (who) => (await (await mcp(who)).listTools()).tools.map((t) => t.name).sort();
   assert.deepEqual(await names('coder'), ['ask', 'check_answer', 'notify', 'report_result']);
-  assert.deepEqual(await names('nori'), ['ack', 'answer', 'get_attachment', 'list_hosts', 'list_sessions', 'next_messages', 'send_message', 'session_status', 'start_session', 'stop_session']);
+  assert.deepEqual(await names('nori'), ['ack', 'answer', 'get_attachment', 'list_hosts', 'list_sessions', 'next_messages', 'send_message', 'session_status', 'start_session', 'stop_session', 'usage']);
 });
 
 test('a waiting receiver gets a result at once and a question is answered', async () => {

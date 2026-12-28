@@ -37,7 +37,21 @@ export class Sessions {
   }
 
   listHosts() {
-    return [...this.hosts].map(([host, h]) => ({ host, online: this.now() - h.seen < ONLINE_MS, ...h.capabilities }));
+    return [...this.hosts].map(([host, { seen, capabilities }]) => ({ host, online: this.now() - seen < ONLINE_MS, ...capabilities }));
+  }
+
+  /** Sessions people have open on the hosts, as their runners last saw them. */
+  openSessions() {
+    return this.listHosts().filter((h) => h.online).flatMap((h) =>
+      (h.open ?? []).map(({ pane, ...s }) => ({ ...s, host: h.host, writable: h.open_sessions === 'control' && Boolean(pane) })));
+  }
+
+  findOpen(id) {
+    return this.openSessions().find((s) => s.id === id);
+  }
+
+  usage() {
+    return [...this.hosts.values()].sort((a, b) => b.seen - a.seen).find((h) => h.capabilities.usage)?.capabilities.usage;
   }
 
   start({ host, agent, model, name, workdir, mode = 'headless', task, attachments }, createdBy) {
@@ -88,6 +102,14 @@ export class Sessions {
   }
 
   send({ id, text: message, attachments }) {
+    const open = this.findOpen(String(id));
+    if (open) {
+      if (!open.writable) throw new HubError(409, 'this session is read only (not in tmux, or the host allows reading only)');
+      text(message, 'text', 8000);
+      parseAttachments(attachments);
+      this.queue(open.host, open.id, 'send_open', { text: message, attachments });
+      return { ...open, message: 'queued' };
+    }
     const session = this.row(id);
     if (session.status === 'stopped') throw new HubError(409, 'session is stopped');
     text(message, 'text', 16_000);
@@ -127,7 +149,7 @@ export class Sessions {
   /** Commands this host may run now. Headless follow-ups wait for the current turn; nothing is typed into a dialog. */
   take(host) {
     this.expire();
-    const rows = this.db.prepare('SELECT c.*, s.mode, s.status FROM commands c JOIN sessions s ON s.id = c.session_id WHERE c.host = ? ORDER BY c.seq').all(host);
+    const rows = this.db.prepare('SELECT c.*, s.mode, s.status FROM commands c LEFT JOIN sessions s ON s.id = c.session_id WHERE c.host = ? ORDER BY c.seq').all(host);
     const busy = new Set();
     const out = [];
     for (const row of rows) {
@@ -137,14 +159,27 @@ export class Sessions {
       }
       busy.add(row.session_id);
       this.db.prepare('DELETE FROM commands WHERE seq = ?').run(row.seq); // at most once: never run a command twice
-      if (row.type !== 'stop') this.update(row.session_id, { status: 'running' });
+      if (!['stop', 'send_open'].includes(row.type)) this.update(row.session_id, { status: 'running' });
       out.push({ type: row.type, session_id: row.session_id, ...JSON.parse(row.payload) });
     }
     return out;
   }
 
+  reportOpen(host, { open_id, status, result, error }) {
+    const known = this.openSessions().find((s) => s.id === open_id && s.host === host);
+    const name = known?.name ?? String(open_id).slice(0, 8);
+    this.store.add({
+      kind: 'result', sender: host, priority: error ? 'high' : 'normal',
+      title: `${name}: ${error ? 'message not delivered' : 'reply'}`.slice(0, 200),
+      body: String(error ?? result ?? '').slice(-8000),
+      meta: { session_id: open_id, status: String(status).slice(0, 20) },
+    });
+    return { ok: true };
+  }
+
   /** A runner reports on its own sessions. Finished turns land in the assistant's inbox. */
-  report(host, { session_id, status, result, error }) {
+  report(host, { session_id, open_id, status, result, error }) {
+    if (open_id) return this.reportOpen(host, { open_id, status, result, error });
     const session = this.row(session_id);
     if (session.host !== host) throw new HubError(404, 'no such session');
     if (!STATUSES.includes(status)) throw new HubError(400, 'unknown status');

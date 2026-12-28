@@ -25,7 +25,7 @@ const attachments = (local) => z.array(z.object({
 const json = (value) => ({ type: 'text', text: JSON.stringify(value, null, 2) });
 
 export function createMcpServer(roles, call, { local = false, attachDirs } = {}) {
-  const server = new McpServer({ name: 'muse-notification', version: '0.1.0' });
+  const server = new McpServer({ name: 'muse-notification', version: '0.2.0' });
   const tool = (name, description, inputSchema, run) =>
     server.registerTool(name, { description, inputSchema }, async (args, extra) => {
       try {
@@ -115,7 +115,9 @@ export function createMcpServer(roles, call, { local = false, attachDirs } = {})
       },
       async (args) => call('start_session', args));
 
-    tool('list_sessions', 'Recent sessions and their status.', {}, async () => call('list_sessions'));
+    tool('usage', 'Claude and Codex plan utilisation (5h and 7d windows), quest tokens and extra cost.', {}, async () => call('usage'));
+
+    tool('list_sessions', 'Sessions started through this hub, and the sessions people currently have open on the hosts.', {}, async () => call('list_sessions'));
 
     tool('session_status', 'Status and latest result of a session; can wait while it is working.',
       { id, wait_seconds: wait }, async (args, signal) => call('session_status', args, signal));

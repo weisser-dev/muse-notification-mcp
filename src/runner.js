@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { ADAPTERS } from './adapters.js';
 import { parseAttachments } from './attachments.js';
+import { listOpen, typeInto } from './open-sessions.js';
+import { fetchUsage } from './usage.js';
 import { NAME_PATTERN } from './sessions.js';
 
 const run = promisify(execFile);
@@ -28,7 +30,8 @@ export function loadConfig(config) {
     return [key, { ...agent, modes, models: agent.models ?? [], command: agent.command ?? agent.type }];
   });
   if (!agents.length) throw new Error('runner config needs at least one agent');
-  return { maxSessions: 3, timeoutMinutes: 120, ...config, agents: Object.fromEntries(agents) };
+  if (!['off', 'read', 'control'].includes(config.openSessions ?? 'off')) throw new Error('openSessions must be off, read or control');
+  return { maxSessions: 3, timeoutMinutes: 120, openSessions: 'off', ...config, agents: Object.fromEntries(agents) };
 }
 
 export class Runner {
@@ -39,6 +42,8 @@ export class Runner {
     this.tmux = tmux;
     this.stateDir = stateDir;
     this.children = new Map();
+    this.awaiting = {};
+    this.open = [];
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.stateFile = join(stateDir, 'sessions.json');
     this.sessions = existsSync(this.stateFile) ? JSON.parse(readFileSync(this.stateFile, 'utf8')) : {};
@@ -51,7 +56,45 @@ export class Runner {
 
   capabilities() {
     const agents = Object.fromEntries(Object.entries(this.config.agents).map(([k, a]) => [k, { type: a.type, models: a.models, modes: a.modes }]));
-    return { agents, workdirs: Object.keys(this.config.workdirs) };
+    return { agents, workdirs: Object.keys(this.config.workdirs), open_sessions: this.config.openSessions, open: this.open ?? [], usage: this.usage ?? undefined };
+  }
+
+  /** Open sessions and plan usage, refreshed before every poll. */
+  async refresh() {
+    if (this.config.usageRemote) this.usage = await fetchUsage(this.config.usageRemote).catch(() => this.usage);
+    if (this.config.openSessions === 'off') return;
+    const command = Object.values(this.config.agents).find((a) => a.type === 'claude')?.command ?? 'claude';
+    const list = await listOpen({ command, tmux: this.tmux, transcript: (id) => this.transcriptText(id) });
+    const own = new Set(Object.values(this.sessions).map((s) => s.nativeId));
+    this.open = list.filter((s) => !own.has(s.id));
+    for (const [id, sentAt] of Object.entries(this.awaiting)) {
+      const session = this.open.find((s) => s.id === id);
+      if (session && (session.status === 'busy' || Date.now() - sentAt < 10_000)) continue;
+      delete this.awaiting[id];
+      await this.reportOpen(id, session ? { status: session.status, result: this.transcriptText(id) } : { status: 'gone' });
+    }
+  }
+
+  async reportOpen(openId, extra) {
+    await this.call('runner_report', { open_id: openId, ...extra }).catch((e) => this.log(`report open=${openId} failed: ${e.message}`));
+  }
+
+  async sendOpen(id, { text, attachments }) {
+    try {
+      if (this.config.openSessions !== 'control') throw new Error('this host does not allow writing into open sessions');
+      await this.refresh();
+      const session = this.open.find((s) => s.id === id);
+      if (!session) throw new Error('no such open session');
+      if (!session.pane) throw new Error('session does not run in tmux');
+      if (!['idle', 'busy'].includes(session.status)) throw new Error(`session needs a human first (status ${session.status})`);
+      const { note } = this.saveAttachments(id, attachments);
+      await typeInto(session.pane, `muse-${id.slice(0, 8)}`, `[via muse-notify] ${text}${note}`, this.tmux);
+      this.awaiting[id] = Date.now();
+      this.log(`message typed into open session=${id}`);
+    } catch (error) {
+      this.log(`send open=${id} refused: ${error.message}`);
+      await this.reportOpen(id, { status: 'failed', error: `message not delivered: ${error.message}` });
+    }
   }
 
   async report(id, status, extra = {}) {
@@ -89,7 +132,8 @@ export class Runner {
     const id = command.session_id;
     try {
       if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error('bad session id');
-      if (command.type === 'start') await this.start(id, command);
+      if (command.type === 'send_open') await this.sendOpen(id, command);
+      else if (command.type === 'start') await this.start(id, command);
       else if (command.type === 'send') await this.send(id, command);
       else if (command.type === 'stop') await this.stop(id);
     } catch (error) {
@@ -132,7 +176,10 @@ export class Runner {
     const config = this.config.agents[session.agent];
     const adapter = ADAPTERS[config.type];
     const { args, stdin } = adapter.turn({ config, model: session.model, name: session.name, nativeId: session.nativeId, resume, prompt, extraDirs });
-    const child = spawn(config.command, args, { cwd: this.config.workdirs[session.workdir], detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    // Without these variables the CLIs use the subscription login and cannot run up an API bill.
+    const env = { ...process.env };
+    if (!config.allowApiKeys) for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY']) delete env[key];
+    const child = spawn(config.command, args, { env, cwd: this.config.workdirs[session.workdir], detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.children.set(id, child);
     let stdout = '';
     let stderr = '';
@@ -255,7 +302,8 @@ export class Runner {
     const watcher = setInterval(() => this.watchRemote().catch((e) => this.log(`watch failed: ${e.message}`)), 10_000);
     while (!signal?.aborted) {
       try {
-        const commands = await this.call('runner_poll', { capabilities: this.capabilities(), wait_seconds: 50 }, signal);
+        await this.refresh().catch((e) => this.log(`refresh failed: ${e.message}`));
+        const commands = await this.call('runner_poll', { capabilities: this.capabilities(), wait_seconds: 15 }, signal);
         for (const command of commands) await this.handle(command);
       } catch (error) {
         if (signal?.aborted) break;
