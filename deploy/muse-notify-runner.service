@@ -1,0 +1,15 @@
+[Unit]
+Description=muse-notify runner (starts agent sessions from the allowlist)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Set User= to the account that holds the agent CLI logins; prefer an unprivileged one.
+ExecStart=/usr/bin/env node /opt/muse-notification-mcp/bin/muse-notify.js runner --config /etc/muse-notify/runner.json
+Restart=always
+RestartSec=10
+# Keep the tmux server of remote sessions alive when the runner restarts.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+{
+  "name": "muse-notification-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that lets coding agents on your own server reach your personal assistant (Muse) when a task is done, blocked or has a question.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "muse-notify": "bin/muse-notify.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=30000 test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^3.25.76"
+  }
+}

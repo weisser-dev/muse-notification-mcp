@@ -1,0 +1,15 @@
+{
+  "url": "https://notify.lan.example",
+  "tokenFile": "/etc/muse-notify/runner.token",
+  "stateDir": "/var/lib/muse-notify",
+  "maxSessions": 3,
+  "workdirs": {
+    "scratch": "/home/agent/scratch",
+    "my-app": "/home/agent/projects/my-app"
+  },
+  "agents": {
+    "claude": { "type": "claude", "models": ["sonnet", "opus"], "modes": ["headless", "remote"], "permissionMode": "acceptEdits" },
+    "codex": { "type": "codex", "sandbox": "workspace-write" },
+    "opencode": { "type": "opencode", "models": ["opencode/big-pickle"] }
+  }
+}
