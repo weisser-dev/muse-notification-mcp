@@ -37,6 +37,18 @@ muse-notify pings --every 10    # or: keep running, check every 10 seconds, one 
 
 If your assistant can only run scheduled tasks, delivery is as fast as its scheduler allows.
 
+## Skill blueprints
+
+The hub only moves pings. These two skills tell each side what to do with them; copy and adapt them.
+
+| Blueprint | For | Install |
+| --------- | --- | ------- |
+| A: [`skills/claude-codex/SKILL.md`](skills/claude-codex/SKILL.md) | Claude Code, Codex: when and how to ping | `~/.claude/skills/muse-notification/`, Codex `~/.agents/skills/muse-notification/` |
+| B: [`skills/muse/SKILL.md`](skills/muse/SKILL.md) | Muse or another assistant: watch, read, tell the user, confirm | wherever your assistant loads skills; replace `MN` with your command |
+
+Blueprint B needs a standing task on the assistant's side. An assistant that only looks once gets only what was
+already waiting.
+
 ## Run the hub
 
 Node 24+:
@@ -59,7 +71,7 @@ claude mcp add --scope user muse -e MUSE_NOTIFY_TOKEN_FILE=$HOME/.config/muse-no
 codex mcp add muse --env MUSE_NOTIFY_TOKEN_FILE=$HOME/.config/muse-notify/token -- muse-notify mcp
 ```
 
-Copy [`skill/SKILL.md`](skill/SKILL.md) to `~/.claude/skills/muse-notification/` (Codex: `~/.agents/skills/`).
+Then install skill blueprint A (below).
 
 A Claude Code hook can ping without the model's help (the session id comes from the hook's stdin). `Stop` fires after
 **every** turn, so add it only where that is what you want:
