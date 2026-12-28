@@ -24,7 +24,7 @@ export async function listOpen({ command = 'claude', tmux = 'tmux', transcript =
     for (let pid = a.pid, depth = 0; pid > 1 && depth < 6 && !pane; pid = parentOf(pid), depth++) pane = panes.get(pid);
     return {
       id: a.sessionId, name: a.name ?? a.sessionId.slice(0, 8), status: a.status ?? 'unknown', cwd: a.cwd,
-      pane, last_reply: transcript(a.sessionId)?.slice(-600),
+      pane, last_reply: transcript(a.sessionId),
     };
   });
 }

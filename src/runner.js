@@ -7,7 +7,6 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { ADAPTERS } from './adapters.js';
-import { parseAttachments } from './attachments.js';
 import { listOpen, typeInto } from './open-sessions.js';
 import { fetchUsage } from './usage.js';
 import { NAME_PATTERN } from './sessions.js';
@@ -64,7 +63,7 @@ export class Runner {
     if (this.config.usageRemote) this.usage = await fetchUsage(this.config.usageRemote).catch(() => this.usage);
     if (this.config.openSessions === 'off') return;
     const command = Object.values(this.config.agents).find((a) => a.type === 'claude')?.command ?? 'claude';
-    const list = await listOpen({ command, tmux: this.tmux, transcript: (id) => this.transcriptText(id) });
+    const list = await listOpen({ command, tmux: this.tmux, transcript: (id) => this.transcriptText(id)?.slice(-4000) });
     const own = new Set(Object.values(this.sessions).map((s) => s.nativeId));
     this.open = list.filter((s) => !own.has(s.id));
     for (const [id, sentAt] of Object.entries(this.awaiting)) {
@@ -79,7 +78,7 @@ export class Runner {
     await this.call('runner_report', { open_id: openId, ...extra }).catch((e) => this.log(`report open=${openId} failed: ${e.message}`));
   }
 
-  async sendOpen(id, { text, attachments }) {
+  async sendOpen(id, { text }) {
     try {
       if (this.config.openSessions !== 'control') throw new Error('this host does not allow writing into open sessions');
       await this.refresh();
@@ -87,8 +86,7 @@ export class Runner {
       if (!session) throw new Error('no such open session');
       if (!session.pane) throw new Error('session does not run in tmux');
       if (!['idle', 'busy'].includes(session.status)) throw new Error(`session needs a human first (status ${session.status})`);
-      const { note } = this.saveAttachments(id, attachments);
-      await typeInto(session.pane, `muse-${id.slice(0, 8)}`, `[via muse-notify] ${text}${note}`, this.tmux);
+      await typeInto(session.pane, `muse-${id.slice(0, 8)}`, `[via muse-notify] ${text}`, this.tmux);
       this.awaiting[id] = Date.now();
       this.log(`message typed into open session=${id}`);
     } catch (error) {
@@ -114,20 +112,6 @@ export class Runner {
     }
   }
 
-  saveAttachments(id, list) {
-    const files = parseAttachments(list);
-    if (!files.length) return { note: '', extraDirs: [] };
-    const dir = join(this.stateDir, 'files', id);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const lines = files.map((f) => {
-      if (f.url) return `- ${f.name}: ${f.url}`;
-      const path = join(dir, `${randomUUID().slice(0, 8)}-${f.name}`);
-      writeFileSync(path, f.data, { mode: 0o600 });
-      return `- ${path}`;
-    });
-    return { note: `\n\nAttached files:\n${lines.join('\n')}`, extraDirs: [dir] };
-  }
-
   async handle(command) {
     const id = command.session_id;
     try {
@@ -145,7 +129,7 @@ export class Runner {
     }
   }
 
-  async start(id, { agent, model, name, workdir, mode, task, attachments }) {
+  async start(id, { agent, model, name, workdir, mode, task }) {
     const config = this.config.agents[agent];
     if (!config || !Object.hasOwn(this.config.agents, agent)) throw new Error('agent not allowed on this host');
     if (!Object.hasOwn(this.config.workdirs, workdir)) throw new Error('workdir not allowed on this host');
@@ -158,24 +142,23 @@ export class Runner {
     const session = { agent, model, name, workdir, mode, status: 'running', nativeId: config.type === 'claude' ? randomUUID() : null };
     this.sessions[id] = session;
     this.save();
-    const { note, extraDirs } = this.saveAttachments(id, attachments);
     this.log(`start session=${id} agent=${agent} mode=${mode} workdir=${workdir}`);
     if (mode === 'remote') {
-      const argv = ADAPTERS[config.type].remote({ config, model, name, nativeId: session.nativeId, prompt: task + note, extraDirs });
+      const argv = ADAPTERS[config.type].remote({ config, model, name, nativeId: session.nativeId, prompt: task });
       // tmux runs a multi-argument command directly, without a shell.
       session.sentAt = Date.now();
       await run(this.tmux, ['new-session', '-d', '-s', `muse-${id.slice(0, 8)}`, '-c', this.config.workdirs[workdir], '-x', '200', '-y', '50', config.command, ...argv]);
       return this.report(id, 'running');
     }
-    this.turn(id, task + note, extraDirs, false);
+    this.turn(id, task, false);
   }
 
   /** One headless turn in the background; follow-ups resume the same conversation. */
-  turn(id, prompt, extraDirs, resume) {
+  turn(id, prompt, resume) {
     const session = this.sessions[id];
     const config = this.config.agents[session.agent];
     const adapter = ADAPTERS[config.type];
-    const { args, stdin } = adapter.turn({ config, model: session.model, name: session.name, nativeId: session.nativeId, resume, prompt, extraDirs });
+    const { args, stdin } = adapter.turn({ config, model: session.model, name: session.name, nativeId: session.nativeId, resume, prompt });
     // Without these variables the CLIs use the subscription login and cannot run up an API bill.
     const env = { ...process.env };
     if (!config.allowApiKeys) for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY']) delete env[key];
@@ -214,23 +197,22 @@ export class Runner {
     return JSON.parse(stdout);
   }
 
-  async send(id, { text, attachments }) {
+  async send(id, { text }) {
     const session = this.sessions[id];
     if (!session) throw new Error('unknown session on this host');
-    const { note, extraDirs } = this.saveAttachments(id, attachments);
     if (session.mode === 'headless') {
       if (this.children.has(id)) throw new Error('session is still working');
       if (!session.nativeId) throw new Error('session cannot be resumed');
       session.status = 'running';
       this.save();
-      return this.turn(id, text + note, extraDirs, true);
+      return this.turn(id, text, true);
     }
     const state = (await this.claudeAgents(this.config.agents[session.agent].command)).find((a) => a.sessionId === session.nativeId);
     if (!state) throw new Error('remote session has ended');
     // Typing into a permission dialog would answer it. Only type when the session is at its prompt or working.
     if (!['idle', 'busy'].includes(state.status)) throw new Error(`session needs a human first (status ${state.status})`);
     const target = `muse-${id.slice(0, 8)}`;
-    const clean = (text + note).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+    const clean = text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
     await run(this.tmux, ['set-buffer', '-b', target, '--', clean]);
     await run(this.tmux, ['paste-buffer', '-p', '-d', '-b', target, '-t', target]);
     await sleep(500);

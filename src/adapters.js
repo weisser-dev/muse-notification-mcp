@@ -12,10 +12,9 @@ const events = (stdout) => stdout.split('\n').map(json).filter(Boolean);
 export const ADAPTERS = {
   claude: {
     modes: ['headless', 'remote'],
-    turn({ config, model, name, nativeId, resume, prompt, extraDirs }) {
+    turn({ config, model, name, nativeId, resume, prompt }) {
       const args = ['-p', '--output-format', 'json', '--permission-mode', config.permissionMode ?? 'acceptEdits'];
       if (model) args.push('--model', model);
-      for (const dir of extraDirs) args.push('--add-dir', dir);
       args.push(...(resume ? ['--resume', nativeId] : ['--session-id', nativeId, '--name', name]));
       return { args, stdin: prompt };
     },
@@ -24,10 +23,9 @@ export const ADAPTERS = {
       if (!out) return { error: 'claude returned no JSON' };
       return out.is_error ? { error: String(out.result ?? out.subtype) } : { result: out.result, nativeId: out.session_id };
     },
-    remote({ config, model, name, nativeId, prompt, extraDirs }) {
+    remote({ config, model, name, nativeId, prompt }) {
       const args = ['--remote-control', name, '--session-id', nativeId, '--permission-mode', config.permissionMode ?? 'acceptEdits'];
       if (model) args.push('--model', model);
-      for (const dir of extraDirs) args.push('--add-dir', dir);
       return [...args, '--', prompt];
     },
   },

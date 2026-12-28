@@ -4,7 +4,7 @@ import { authenticate, networkFilter } from './auth.js';
 import { HubError } from './errors.js';
 import { createMcpServer } from './mcp.js';
 
-const MAX_BODY = 15 * 1024 * 1024; // 10 MB of attachments as base64
+const MAX_BODY = 512 * 1024; // the largest request is a runner listing its open sessions
 
 async function readJson(request) {
   const chunks = [];

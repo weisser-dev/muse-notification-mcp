@@ -4,8 +4,8 @@ import { Sessions } from './sessions.js';
 
 export const MAX_WAIT_SECONDS = 600;
 export const OPERATIONS = {
-  send: ['send', 'status'],
-  receive: ['next', 'ack', 'answer', 'get_attachment'],
+  send: ['ping'],
+  receive: ['pings', 'ack'],
   control: ['usage', 'list_hosts', 'start_session', 'list_sessions', 'session_status', 'send_message', 'stop_session'],
   runner: ['runner_poll', 'runner_report'],
 };
@@ -13,18 +13,11 @@ const roleOf = Object.fromEntries(Object.entries(OPERATIONS).flatMap(([role, ops
 const millis = (value) => Math.min(Math.max(Number(value) || 0, 0), MAX_WAIT_SECONDS) * 1000;
 
 export class Hub {
-  constructor(store, { onMessage = () => {}, perMinute = 60 } = {}) {
+  constructor(store, { perMinute = 60 } = {}) {
     this.store = store;
     this.sessions = new Sessions(store);
     this.perMinute = perMinute;
     this.recent = new Map();
-    const add = store.add.bind(store);
-    store.add = (message) => {
-      const usage = this.sessions?.usage();
-      const stored = add(usage ? { ...message, meta: { ...message.meta, usage } } : message);
-      onMessage(stored);
-      return stored;
-    };
   }
 
   limit(client) {
@@ -39,37 +32,25 @@ export class Hub {
     if (!client.roles.includes(roleOf[operation])) throw new HubError(403, `this token may not ${operation}`);
     const { store, sessions } = this;
     switch (operation) {
-      case 'send': {
+      case 'ping':
         this.limit(client);
-        const { kind, title, body, priority, meta, attachments } = args;
-        return store.add({ kind, title, body, priority, meta, attachments, sender: client.name });
-      }
-      case 'status': {
-        if (store.get(args.id).sender !== client.name) throw new HubError(404, 'no such message');
-        return store.waitFor(`answer:${args.id}`, () => {
-          const message = store.get(args.id);
-          return { done: message.kind !== 'ask' || Boolean(message.answered_at), value: message };
+        return store.ping({ session_id: args.session_id, status: args.status, sender: client.name });
+      case 'pings':
+        return store.waitFor('ping', () => {
+          const pings = signal?.aborted ? [] : store.take();
+          const line = pings.length ? sessions.usage()?.line : undefined;
+          return { done: pings.length > 0, value: line ? pings.map((p) => ({ ...p, usage: line })) : pings };
         }, millis(args.wait_seconds), signal);
-      }
-      case 'next': {
-        const count = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
-        return store.waitFor('message', () => {
-          const messages = signal?.aborted ? [] : store.take(count);
-          return { done: messages.length > 0, value: messages };
-        }, millis(args.wait_seconds), signal);
-      }
       case 'ack': return store.ack(args.id);
-      case 'answer': return store.answer(args.id, args.text, args.from_owner === true ? 'owner' : client.name);
-      case 'get_attachment': return store.attachment(args.id);
-      case 'list_hosts': return sessions.listHosts();
+      case 'usage': return sessions.usage() ?? { line: 'no usage reported' };
+      case 'list_hosts': return sessions.listHosts().map(({ open, ...host }) => host);
       case 'start_session':
         this.limit(client);
         return sessions.start(args, client.name);
       case 'list_sessions': return { started: sessions.list(), open: sessions.openSessions().map(({ last_reply, ...s }) => s) };
-      case 'usage': return sessions.usage() ?? { line: 'no usage reported' };
       case 'session_status': {
         const open = sessions.findOpen(String(args.id));
-        if (open) return { ...open, usage: sessions.usage() };
+        if (open) return open;
         // Waits while a turn is queued or running.
         return store.waitFor(`session:${args.id}`, () => {
           const session = sessions.get(args.id);

@@ -1,23 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ADAPTERS } from '../src/adapters.js';
-import { inlinePaths, parseAttachments } from '../src/attachments.js';
 import { Hub } from '../src/hub.js';
-import { createMcpServer } from '../src/mcp.js';
 import { loadConfig, Runner } from '../src/runner.js';
 import { billing, summarize } from '../src/usage.js';
 import { bind } from '../src/server.js';
 import { Store } from '../src/store.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'muse-runner-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
-const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64').toString('base64');
 const client = (name, ...roles) => ({ name, roles });
 const config = {
   url: 'http://unused', tokenFile: 'unused', workdirs: { demo: dir },
@@ -36,19 +31,17 @@ function setup() {
 }
 const start = { host: 'box', agent: 'claude', workdir: 'demo', task: '--dangerously-skip-permissions; rm -rf /' };
 
-test('start, result back to the inbox, follow-up resumes', async () => {
+test('start, a ping when done, details by id, follow-up resumes', async () => {
   const { nori, poll } = setup();
   await assert.rejects(nori('start_session', start), /offline/);
   await poll();
-  const session = await nori('start_session', { ...start, name: 'Demo run', attachments: [{ name: 'shot.png', data: PNG }] });
-  assert.equal(session.status, 'queued');
+  const session = await nori('start_session', { ...start, name: 'Demo run' });
   await poll();
   let state = await nori('session_status', { id: session.id, wait_seconds: 5 });
   assert.equal(state.status, 'idle');
-  assert.match(state.result, /^started: --dangerously-skip-permissions; rm -rf \/\n\nAttached files:\n- .*shot\.png$/);
-  const [message] = await nori('next', {});
-  assert.equal(message.title, 'Demo run: success');
-  assert.equal(message.session_id, session.id);
+  assert.equal(state.result, 'started: --dangerously-skip-permissions; rm -rf /');
+  const [ping] = await nori('pings');
+  assert.deepEqual([ping.session_id, ping.status], [session.id, 'done']);
 
   await nori('send_message', { id: session.id, text: 'and now?' });
   await poll();
@@ -83,30 +76,8 @@ test('a sender token cannot control sessions; a stopped queued session never sta
   assert.equal(Object.keys(runner.sessions).length, 0);
 });
 
-test('images come back as MCP image content; fake images and foreign paths are refused', async () => {
-  const { hub } = setup();
-  await hub.call(client('coder', 'send'), 'send', { kind: 'notify', title: 'screenshot', attachments: [{ name: 'a.png', data: PNG }] });
-  const server = createMcpServer(['receive'], bind(hub, client('nori', 'receive')));
-  const mcp = new Client({ name: 't', version: '1' });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(a), mcp.connect(b)]);
-  const { content } = await mcp.callTool({ name: 'next_messages', arguments: {} });
-  assert.deepEqual(content.map((c) => c.type), ['text', 'image']);
-  assert.equal(content[1].mimeType, 'image/png');
-
-  assert.equal(parseAttachments([{ name: 'x.png', data: Buffer.from('nope').toString('base64') }])[0].mime_type, 'application/octet-stream');
-  assert.throws(() => parseAttachments([{ path: '/etc/passwd' }]), /does not read paths/);
-  assert.throws(() => parseAttachments([{ url: 'file:///etc/passwd' }]), /http/);
-  writeFileSync(join(dir, 'ok.txt'), 'ok');
-  writeFileSync(join(dir, '.env'), 'A=1');
-  symlinkSync('/etc/hostname', join(dir, 'escape'));
-  assert.equal(Buffer.from(inlinePaths([{ path: join(dir, 'ok.txt') }], [dir])[0].data, 'base64').toString(), 'ok');
-  assert.throws(() => inlinePaths([{ path: join(dir, 'escape') }], [dir]), /outside/);
-  assert.throws(() => inlinePaths([{ path: join(dir, '.env') }], [dir]), /credential/);
-});
-
 test('agent command lines and output parsing', () => {
-  const base = { config: {}, model: 'm', name: 'n', nativeId: 'id-1', prompt: 'p', extraDirs: [] };
+  const base = { config: {}, model: 'm', name: 'n', nativeId: 'id-1', prompt: 'p' };
   assert.deepEqual(ADAPTERS.codex.turn({ ...base, resume: true }).args.slice(-3), ['m', 'id-1', '-']);
   assert.deepEqual(ADAPTERS.opencode.turn({ ...base, resume: false }).args.slice(-2), ['--', 'p']);
   assert.deepEqual(ADAPTERS.claude.remote(base).slice(-2), ['--', 'p']);
@@ -134,8 +105,8 @@ test('open sessions are listed and writable only where the host allows it; usage
   const [command] = await hub.call(box, 'runner_poll', { capabilities: { open_sessions: 'control', open, usage } });
   assert.equal(command.type, 'send_open');
   await hub.call(box, 'runner_report', { open_id: 'aaa', status: 'idle', result: 'all good' });
-  const [message] = await nori('next', {});
-  assert.equal(message.title, 'work: reply');
-  assert.equal(message.usage.claude['5h'], 24);
+  const [ping] = await nori('pings');
+  assert.deepEqual([ping.session_id, ping.status], ['aaa', 'done']);
+  assert.match(ping.usage, /Claude 5h 24%/);
   assert.equal(billing({ env: { ANTHROPIC_API_KEY: 'x' }, home: dir }).extra_cost_cents, null);
 });

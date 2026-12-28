@@ -1,35 +1,15 @@
-import { randomUUID } from 'node:crypto';
+// The queue holds pings only: which session, which state. Details stay in the session.
 import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { parseAttachments } from './attachments.js';
 import { HubError } from './errors.js';
-import { redact } from './redact.js';
 
-export const KINDS = ['notify', 'ask', 'result'];
-export const PRIORITIES = ['low', 'normal', 'high'];
-
-const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
-
-function publicMessage(row) {
-  return {
-    id: row.id,
-    kind: row.kind,
-    priority: row.priority,
-    sender: row.sender,
-    title: row.title,
-    body: row.body,
-    ...(row.meta ? JSON.parse(row.meta) : {}),
-    created_at: iso(row.created_at),
-    delivered_at: iso(row.delivered_at),
-    acked_at: iso(row.acked_at),
-    answer: row.answer,
-    answered_by: row.answered_by,
-    answered_at: iso(row.answered_at),
-  };
-}
+export const PING_STATUSES = ['done', 'failed', 'blocked', 'question'];
+export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$/;
+const iso = (ms) => new Date(ms).toISOString();
+const present = ({ id, session_id, status, sender, created_at }) => ({ id, session_id, status, from: sender, at: iso(created_at) });
 
 export class Store {
-  constructor(path = ':memory:', { now = Date.now, leaseMs = 5 * 60_000, retentionMs = 30 * 86_400_000 } = {}) {
+  constructor(path = ':memory:', { now = Date.now, leaseMs = 5 * 60_000, retentionMs = 7 * 86_400_000 } = {}) {
     this.now = now;
     this.leaseMs = leaseMs;
     this.retentionMs = retentionMs;
@@ -37,86 +17,37 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS messages (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, priority TEXT NOT NULL, sender TEXT NOT NULL,
-        title TEXT NOT NULL, body TEXT NOT NULL, meta TEXT,
-        created_at INTEGER NOT NULL, delivered_at INTEGER, leased_until INTEGER NOT NULL DEFAULT 0,
-        acked_at INTEGER, answer TEXT, answered_by TEXT, answered_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS attachments (
-        id TEXT PRIMARY KEY, message_id TEXT NOT NULL, name TEXT NOT NULL, mime_type TEXT, url TEXT, size INTEGER, data BLOB
+      CREATE TABLE IF NOT EXISTS pings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, status TEXT NOT NULL, sender TEXT NOT NULL,
+        created_at INTEGER NOT NULL, leased_until INTEGER NOT NULL DEFAULT 0, acked_at INTEGER
       );`);
   }
 
-  add({ kind, sender, title, body = '', priority = 'normal', meta, attachments }) {
-    if (!KINDS.includes(kind)) throw new HubError(400, 'unknown kind');
-    if (!PRIORITIES.includes(priority)) throw new HubError(400, 'unknown priority');
-    if (typeof title !== 'string' || !title.trim() || title.length > 200) throw new HubError(400, 'title: 1-200 characters');
-    if (typeof body !== 'string' || body.length > 8000) throw new HubError(400, 'body: at most 8000 characters');
-    const metaJson = meta ? redact(JSON.stringify(meta)) : null;
-    if (metaJson && metaJson.length > 4000) throw new HubError(400, 'details too large');
-    const files = parseAttachments(attachments);
-    this.prune();
-    const id = randomUUID();
-    this.db
-      .prepare('INSERT INTO messages (id, kind, priority, sender, title, body, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, kind, priority, sender, redact(title), redact(body), metaJson, this.now());
-    const insert = this.db.prepare('INSERT INTO attachments VALUES (?, ?, ?, ?, ?, ?, ?)');
-    for (const f of files) insert.run(randomUUID(), id, redact(f.name), f.mime_type, f.url, f.size, f.data);
-    this.events.emit('message');
-    return this.get(id);
+  /** A newer ping for a session replaces its unconfirmed one: only the latest state matters. */
+  ping({ session_id, status, sender }) {
+    if (typeof session_id !== 'string' || !SESSION_ID.test(session_id)) throw new HubError(400, 'session_id: 3-80 letters, digits, _ -');
+    if (!PING_STATUSES.includes(status)) throw new HubError(400, `status: ${PING_STATUSES.join(', ')}`);
+    this.db.prepare('DELETE FROM pings WHERE (session_id = ? AND sender = ? AND acked_at IS NULL) OR acked_at < ?')
+      .run(session_id, sender, this.now() - this.retentionMs);
+    const { lastInsertRowid } = this.db.prepare('INSERT INTO pings (session_id, status, sender, created_at) VALUES (?, ?, ?, ?)')
+      .run(session_id, status, sender, this.now());
+    this.events.emit('ping');
+    return present(this.db.prepare('SELECT * FROM pings WHERE id = ?').get(lastInsertRowid));
   }
 
-  get(id) {
-    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(String(id));
-    if (!row) throw new HubError(404, 'no such message');
-    return this.present(row);
-  }
-
-  present(row) {
-    const files = this.db.prepare('SELECT id, name, mime_type, url, size FROM attachments WHERE message_id = ? ORDER BY rowid').all(row.id);
-    return { ...publicMessage(row), ...(files.length ? { attachments: files.map((f) => ({ ...f })) } : {}) };
-  }
-
-  attachment(id) {
-    const row = this.db.prepare('SELECT * FROM attachments WHERE id = ?').get(String(id));
-    if (!row) throw new HubError(404, 'no such attachment');
-    return { id: row.id, name: row.name, mime_type: row.mime_type, url: row.url, size: row.size,
-      data: row.data ? Buffer.from(row.data).toString('base64') : null };
-  }
-
-  /** Hands out unacknowledged messages and leases them, so two receivers do not report the same one. */
-  take(limit = 20) {
+  /** Hands out unconfirmed pings and leases them, so two receivers do not report the same one. */
+  take(limit = 50) {
     const now = this.now();
-    const rows = this.db
-      .prepare(`SELECT * FROM messages WHERE acked_at IS NULL AND leased_until <= ?
-                ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, seq LIMIT ?`)
-      .all(now, limit);
-    const lease = this.db.prepare('UPDATE messages SET leased_until = ?, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?');
-    return rows.map((row) => {
-      lease.run(now + this.leaseMs, now, row.id);
-      return this.present({ ...row, delivered_at: row.delivered_at ?? now });
-    });
+    const rows = this.db.prepare('SELECT * FROM pings WHERE acked_at IS NULL AND leased_until <= ? ORDER BY id LIMIT ?').all(now, limit);
+    const lease = this.db.prepare('UPDATE pings SET leased_until = ? WHERE id = ?');
+    for (const row of rows) lease.run(now + this.leaseMs, row.id);
+    return rows.map(present);
   }
 
   ack(id) {
-    this.get(id);
-    this.db.prepare('UPDATE messages SET acked_at = COALESCE(acked_at, ?) WHERE id = ?').run(this.now(), id);
-    return this.get(id);
-  }
-
-  answer(id, text, answeredBy) {
-    const message = this.get(id);
-    if (message.kind !== 'ask') throw new HubError(400, 'only questions can be answered');
-    if (message.answered_at) throw new HubError(409, 'already answered');
-    if (typeof text !== 'string' || !text.trim() || text.length > 4000) throw new HubError(400, 'answer: 1-4000 characters');
-    const now = this.now();
-    this.db
-      .prepare('UPDATE messages SET answer = ?, answered_by = ?, answered_at = ?, acked_at = COALESCE(acked_at, ?) WHERE id = ?')
-      .run(redact(text), answeredBy, now, now, id);
-    this.events.emit(`answer:${id}`);
-    return this.get(id);
+    const { changes } = this.db.prepare('UPDATE pings SET acked_at = COALESCE(acked_at, ?) WHERE id = ?').run(this.now(), Number(id));
+    if (!changes) throw new HubError(404, 'no such ping');
+    return { id: Number(id), acked: true };
   }
 
   /** Resolves with produce() as soon as it yields something, or with its last value after `ms`. */
@@ -139,18 +70,13 @@ export class Store {
           finish(reject, error);
         }
       };
-      // An aborted waiter must not lease messages nobody will read.
+      // An aborted waiter must not lease pings nobody will read.
       const abort = () => finish(resolve, first.value);
       const timer = setTimeout(() => finish(resolve, first.value), ms);
-      const recheck = setInterval(check, 15_000); // picks up expired leases
+      const recheck = setInterval(check, 10_000); // picks up expired leases
       this.events.on(event, check);
       signal?.addEventListener('abort', abort, { once: true });
     });
-  }
-
-  prune() {
-    this.db.prepare('DELETE FROM messages WHERE acked_at IS NOT NULL AND acked_at < ?').run(this.now() - this.retentionMs);
-    this.db.exec('DELETE FROM attachments WHERE message_id NOT IN (SELECT id FROM messages)');
   }
 
   close() {

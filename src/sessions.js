@@ -1,7 +1,6 @@
 // Sessions the assistant starts on allowlisted hosts. The hub only keeps state and hands commands to runners; the
 // runner on each host decides what may actually be executed.
 import { randomUUID } from 'node:crypto';
-import { parseAttachments } from './attachments.js';
 import { HubError } from './errors.js';
 import { redact } from './redact.js';
 
@@ -43,7 +42,7 @@ export class Sessions {
   /** Sessions people have open on the hosts, as their runners last saw them. */
   openSessions() {
     return this.listHosts().filter((h) => h.online).flatMap((h) =>
-      (h.open ?? []).map(({ pane, ...s }) => ({ ...s, host: h.host, writable: h.open_sessions === 'control' && Boolean(pane) })));
+      (h.open ?? []).map(({ pane, last_reply, ...s }) => ({ ...s, last_reply: last_reply && redact(String(last_reply)), host: h.host, writable: h.open_sessions === 'control' && Boolean(pane) })));
   }
 
   findOpen(id) {
@@ -54,7 +53,7 @@ export class Sessions {
     return [...this.hosts.values()].sort((a, b) => b.seen - a.seen).find((h) => h.capabilities.usage)?.capabilities.usage;
   }
 
-  start({ host, agent, model, name, workdir, mode = 'headless', task, attachments }, createdBy) {
+  start({ host, agent, model, name, workdir, mode = 'headless', task }, createdBy) {
     const known = this.hosts.get(host);
     if (!known || this.now() - known.seen >= ONLINE_MS) throw new HubError(409, 'host unknown or offline (see list_hosts)');
     const agents = known.capabilities.agents ?? {};
@@ -68,11 +67,10 @@ export class Sessions {
     const id = randomUUID();
     const label = name ?? `${agent}-${id.slice(0, 8)}`;
     if (!NAME_PATTERN.test(label)) throw new HubError(400, 'name: letters, digits, spaces . _ - (max 60)');
-    parseAttachments(attachments);
     const now = this.now();
     this.db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)')
       .run(id, host, agent, chosen, label, workdir, mode, 'queued', redact(task), createdBy, now, now);
-    this.queue(host, id, 'start', { agent, model: chosen, name: label, workdir, mode, task, attachments });
+    this.queue(host, id, 'start', { agent, model: chosen, name: label, workdir, mode, task });
     return this.get(id);
   }
 
@@ -101,20 +99,18 @@ export class Sessions {
       .all().map((row) => ({ ...row, updated_at: iso(row.updated_at) }));
   }
 
-  send({ id, text: message, attachments }) {
+  send({ id, text: message }) {
     const open = this.findOpen(String(id));
     if (open) {
       if (!open.writable) throw new HubError(409, 'this session is read only (not in tmux, or the host allows reading only)');
       text(message, 'text', 8000);
-      parseAttachments(attachments);
-      this.queue(open.host, open.id, 'send_open', { text: message, attachments });
+      this.queue(open.host, open.id, 'send_open', { text: message });
       return { ...open, message: 'queued' };
     }
     const session = this.row(id);
     if (session.status === 'stopped') throw new HubError(409, 'session is stopped');
     text(message, 'text', 16_000);
-    parseAttachments(attachments);
-    this.queue(session.host, session.id, 'send', { text: message, attachments });
+    this.queue(session.host, session.id, 'send', { text: message });
     return this.get(id);
   }
 
@@ -165,21 +161,17 @@ export class Sessions {
     return out;
   }
 
-  reportOpen(host, { open_id, status, result, error }) {
-    const known = this.openSessions().find((s) => s.id === open_id && s.host === host);
-    const name = known?.name ?? String(open_id).slice(0, 8);
-    this.store.add({
-      kind: 'result', sender: host, priority: error ? 'high' : 'normal',
-      title: `${name}: ${error ? 'message not delivered' : 'reply'}`.slice(0, 200),
-      body: String(error ?? result ?? '').slice(-8000),
-      meta: { session_id: open_id, status: String(status).slice(0, 20) },
-    });
+  reportOpen(host, { open_id, status, error }) {
+    if (!this.openSessions().some((s) => s.id === open_id && s.host === host) && status !== 'gone') {
+      throw new HubError(404, 'no such session');
+    }
+    this.store.ping({ session_id: open_id, status: error || status === 'gone' ? 'failed' : status === 'waiting' ? 'blocked' : 'done', sender: host });
     return { ok: true };
   }
 
-  /** A runner reports on its own sessions. Finished turns land in the assistant's inbox. */
+  /** A runner reports on its own sessions. A finished turn pings the assistant. */
   report(host, { session_id, open_id, status, result, error }) {
-    if (open_id) return this.reportOpen(host, { open_id, status, result, error });
+    if (open_id) return this.reportOpen(host, { open_id, status, error });
     const session = this.row(session_id);
     if (session.host !== host) throw new HubError(404, 'no such session');
     if (!STATUSES.includes(status)) throw new HubError(400, 'unknown status');
@@ -189,13 +181,7 @@ export class Sessions {
     const changed = status !== session.status || (next.result && next.result !== session.result);
     this.update(session_id, next);
     if (changed && ['idle', 'failed', 'waiting'].includes(status)) {
-      const outcome = { idle: 'success', failed: 'failed', waiting: 'needs_input' }[status];
-      this.store.add({
-        kind: 'result', sender: host, priority: status === 'idle' ? 'normal' : 'high',
-        title: `${session.name}: ${outcome.replace('_', ' ')}`.slice(0, 200),
-        body: (next.result ?? next.error ?? '').slice(0, 8000),
-        meta: { session_id, agent: session.agent, status: outcome },
-      });
+      this.store.ping({ session_id, status: { idle: 'done', failed: 'failed', waiting: 'blocked' }[status], sender: host });
     }
     return this.get(session_id);
   }
